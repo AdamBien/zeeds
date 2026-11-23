@@ -4,11 +4,12 @@ String name = MethodHandles.lookup().lookupClass().getName();
 String version = "2026-11-21.1";
 String VERSION_SEPARATOR = "_v";
 
-record Request(Path source, Path destination, String folderName, String suffix) {
+record Request(Path source, Path destination, String folderName, String suffix, Set<String> ignored) {
 
     static final String NAME_OPTION = "-name";
     static final String SUFFIX_OPTION = "-suffix";
-    static final Set<String> OPTIONS = Set.of(NAME_OPTION, SUFFIX_OPTION);
+    static final String IGNORE_OPTION = "-ignore";
+    static final Set<String> OPTIONS = Set.of(NAME_OPTION, SUFFIX_OPTION, IGNORE_OPTION);
 
     static Request from(List<String> args) {
         var positional = new ArrayList<String>();
@@ -24,14 +25,18 @@ record Request(Path source, Path destination, String folderName, String suffix) 
             }
             options.put(arg, args.get(++i));
         }
-        if (positional.size() != 2) {
-            throw new IllegalArgumentException("Expected <source-folder> and <destination-path>, got " + positional);
+        if (positional.isEmpty() || positional.size() > 2) {
+            throw new IllegalArgumentException("Expected <source-folder> and optional <destination-path>, got " + positional);
         }
         var source = Path.of(positional.get(0)).toAbsolutePath().normalize();
-        var destination = Path.of(positional.get(1)).toAbsolutePath().normalize();
+        var destination = Path.of(positional.size() == 2 ? positional.get(1) : ".").toAbsolutePath().normalize();
         var folderName = options.getOrDefault(NAME_OPTION, source.getFileName().toString());
         var suffix = options.getOrDefault(SUFFIX_OPTION, "");
-        return new Request(source, destination, folderName, suffix);
+        var ignored = Stream.of(options.getOrDefault(IGNORE_OPTION, "").split(","))
+                .map(String::strip)
+                .filter(folder -> !folder.isEmpty())
+                .collect(Collectors.toSet());
+        return new Request(source, destination, folderName, suffix, ignored);
     }
 
     String baseName() {
@@ -44,11 +49,13 @@ void main(String... args) throws Exception {
     var arguments = List.of(args);
     if (arguments.isEmpty() || arguments.contains("-help")) {
         IO.println("""
-                Usage: %s <source-folder> <destination-path> [options]
-                  Copies <source-folder> into <destination-path> as [NAME][SUFFIX].
+                Usage: %s <source-folder> [destination-path] [options]
+                  Copies <source-folder> into [destination-path] as [NAME][SUFFIX].
+                  [destination-path] defaults to the current directory.
                   If that folder exists, %s1, %s2, ... is appended.
                   -name <name>      Target folder name (default: source folder name)
                   -suffix <suffix>  Suffix appended to the name (default: none)
+                  -ignore <names>   Comma-separated folder names to skip at any depth (default: none)
                   -help             Show this help
                   -version          Show version
                 """.formatted(name, VERSION_SEPARATOR, VERSION_SEPARATOR));
@@ -74,7 +81,7 @@ void main(String... args) throws Exception {
         System.exit(1);
     }
     var target = availableTarget(request);
-    copy(request.source(), target);
+    copy(request.source(), target, request.ignored());
     IO.println("Copied " + request.source() + " to " + target);
 }
 
@@ -88,10 +95,11 @@ Path availableTarget(Request request) {
             .orElse(base);
 }
 
-void copy(Path source, Path target) throws IOException {
+void copy(Path source, Path target, Set<String> ignored) throws IOException {
     Files.createDirectories(target);
     try (var entries = Files.walk(source)) {
         var failures = entries
+                .filter(entry -> !isIgnored(source, entry, ignored))
                 .map(entry -> copyEntry(source, target, entry))
                 .flatMap(Optional::stream)
                 .toList();
@@ -99,6 +107,15 @@ void copy(Path source, Path target) throws IOException {
             throw new IOException(String.join("\n", failures));
         }
     }
+}
+
+boolean isIgnored(Path source, Path entry, Set<String> ignored) {
+    for (var part : source.relativize(entry)) {
+        if (ignored.contains(part.toString())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Optional<String> copyEntry(Path source, Path target, Path entry) {
