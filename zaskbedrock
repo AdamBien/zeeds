@@ -1,0 +1,369 @@
+#!/usr/bin/env -S java --source 25
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpRequest.BodyPublishers;
+import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Properties;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+/// Sends a single prompt to an Anthropic model on Amazon Bedrock Mantle and prints the answer.
+///
+/// Reads its configuration the way zsmith does, with the script's own home: each layer overrides
+/// the previous, `~/.zaskbedrock/app.properties`, `./app.properties`, then system properties.
+/// The keys are the ones zsmith's Bedrock support documents, so a zsmith properties file can be
+/// copied over as is:
+///
+///   bedrock.region          required, e.g. eu-north-1
+///   bedrock.api.key         falls back to anthropic.api.key
+///   claude.model            bare names get the `anthropic.` prefix; default claude-opus-5
+///   anthropic.version       default 2023-06-01
+///   anthropic.workspace.id  falls back to bedrock.project.id, sent as anthropic-workspace-id
+///   claude.effort           sent as output_config.effort when set
+///   claude.thinking         sent as thinking.type when set
+///   http.connect.timeout    ISO-8601 duration, default PT10S
+///   http.request.timeout    ISO-8601 duration, default PT5M
+///
+/// Unlike zsmith, the script is Bedrock-only, so `llm.provider` is ignored. It speaks the
+/// Anthropic Messages route (`/anthropic/v1/messages`); models served over Bedrock Mantle's
+/// OpenAI-compatible route (NVIDIA Nemotron) and cross-Region-only models (Amazon Ergo) are out
+/// of scope. The answer goes to stdout, everything else to stderr, so the output can be piped.
+
+interface Boundary {
+
+    String NAME = MethodHandles.lookup().lookupClass().getEnclosingClass().getName();
+    String VERSION = "2026-12-03.3";
+
+    static void ask(List<String> args) throws Exception {
+        System.err.println(NAME + " " + VERSION);
+        if (args.contains("-help")) {
+            IO.println("""
+                    Usage: %s [options] [prompt...]
+                      Reads the prompt from stdin when none is given as argument.
+                      -system <text>  system prompt
+                      -raw            print the full JSON response instead of the text blocks
+                      -help           show this help
+                      -version        show version
+
+                    Configuration: ~/.%s/app.properties, ./app.properties, system properties
+                      bedrock.region, bedrock.api.key (or anthropic.api.key), claude.model,
+                      anthropic.version, anthropic.workspace.id (or bedrock.project.id),
+                      claude.effort, claude.thinking, http.connect.timeout, http.request.timeout
+                    """.formatted(NAME, NAME));
+            return;
+        }
+        if (args.contains("-version")) {
+            return;
+        }
+        var invocation = Entity.Invocation.parse(args);
+        var prompt = invocation.prompt().isBlank() ? Control.stdin() : invocation.prompt();
+        if (prompt.isBlank()) {
+            System.err.println("no prompt given: pass it as argument or pipe it to stdin");
+            System.exit(1);
+        }
+        var configuration = new Entity.Configuration(Control.loadProperties());
+        var request = configure(configuration, invocation.system(), prompt);
+        System.err.println("endpoint: " + request.endpoint());
+        System.err.println("model: " + configuration.model());
+        var answer = Control.send(request, configuration);
+        if (!answer.ok()) {
+            System.err.println("bedrock API error %d: %s".formatted(answer.status(), answer.body()));
+            System.exit(2);
+        }
+        IO.println(invocation.raw() ? answer.body() : answer.text());
+        System.err.println(answer.summary());
+    }
+
+    /// A missing key is a usage error, reported as one line rather than a stack trace.
+    static Entity.Request configure(Entity.Configuration configuration, String system, String prompt) {
+        try {
+            return configuration.request(system, prompt);
+        } catch (IllegalStateException e) {
+            System.err.println(e.getMessage());
+            System.exit(1);
+            return null;
+        }
+    }
+}
+
+interface Control {
+
+    /// The script name is also the configuration home: `~/.zaskbedrock/app.properties`.
+    String APP_NAME = Boundary.NAME;
+    String PROPERTIES_FILE = "app.properties";
+
+    /// Same layering as zsmith's ZCfg: global, then local, then system properties.
+    static Properties loadProperties() {
+        var properties = new Properties();
+        load(Path.of(System.getProperty("user.home"), "." + APP_NAME, PROPERTIES_FILE), properties);
+        load(Path.of(PROPERTIES_FILE), properties);
+        properties.putAll(System.getProperties());
+        return properties;
+    }
+
+    static void load(Path file, Properties properties) {
+        if (!Files.exists(file)) {
+            return;
+        }
+        try (var in = Files.newInputStream(file)) {
+            properties.load(in);
+        } catch (IOException e) {
+            throw new UncheckedIOException("cannot load properties from " + file, e);
+        }
+    }
+
+    static String stdin() throws IOException {
+        if (System.console() != null && System.console().isTerminal()) {
+            return "";
+        }
+        return new String(System.in.readAllBytes(), StandardCharsets.UTF_8).trim();
+    }
+
+    static Entity.Answer send(Entity.Request request, Entity.Configuration configuration) throws Exception {
+        var builder = HttpRequest.newBuilder(request.endpoint())
+                .timeout(configuration.requestTimeout())
+                .POST(BodyPublishers.ofString(request.body()));
+        request.headers().forEach(builder::header);
+        try (var client = HttpClient.newBuilder().connectTimeout(configuration.connectTimeout()).build()) {
+            var response = client.send(builder.build(), BodyHandlers.ofString());
+            return new Entity.Answer(response.statusCode(), response.body());
+        }
+    }
+}
+
+interface Entity {
+
+    record Invocation(String system, String prompt, boolean raw) {
+
+        static Invocation parse(List<String> args) {
+            var system = "";
+            var raw = false;
+            var words = new ArrayList<String>();
+            for (var i = 0; i < args.size(); i++) {
+                var arg = args.get(i);
+                switch (arg) {
+                    case "-system" -> system = i + 1 < args.size() ? args.get(++i) : "";
+                    case "-raw" -> raw = true;
+                    default -> words.add(arg);
+                }
+            }
+            return new Invocation(system, String.join(" ", words), raw);
+        }
+    }
+
+    record Configuration(Properties properties) {
+
+        static final String DEFAULT_MODEL = "claude-opus-5";
+        static final String DEFAULT_VERSION = "2023-06-01";
+        static final int MAX_TOKENS = 8_192;
+
+        String region() {
+            return required("bedrock.region").trim();
+        }
+
+        String apiKey() {
+            return optional("bedrock.api.key")
+                    .orElseGet(() -> required("anthropic.api.key"));
+        }
+
+        /// A bare name gets the Anthropic namespace Bedrock expects; a name containing a `.`
+        /// (`anthropic.claude-haiku-4-5`, `us.anthropic.claude-opus-5`) is sent verbatim.
+        String model() {
+            var name = optional("claude.model").orElse(DEFAULT_MODEL);
+            return name.contains(".") ? name : "anthropic." + name;
+        }
+
+        String version() {
+            return optional("anthropic.version").orElse(DEFAULT_VERSION);
+        }
+
+        Optional<String> workspaceId() {
+            return optional("anthropic.workspace.id")
+                    .or(() -> optional("bedrock.project.id"));
+        }
+
+        Optional<String> effort() {
+            return optional("claude.effort");
+        }
+
+        Optional<String> thinking() {
+            return optional("claude.thinking");
+        }
+
+        Duration connectTimeout() {
+            return duration("http.connect.timeout", Duration.ofSeconds(10));
+        }
+
+        Duration requestTimeout() {
+            return duration("http.request.timeout", Duration.ofMinutes(5));
+        }
+
+        URI endpoint() {
+            return URI.create("https://bedrock-mantle.%s.api.aws/anthropic/v1/messages".formatted(region()));
+        }
+
+        Request request(String system, String prompt) {
+            var endpoint = endpoint();
+            var body = """
+                    {
+                      "model": %s,
+                      "max_tokens": %d,
+                      "messages": [{"role": "user", "content": %s}]%s
+                    }
+                    """.formatted(Json.string(model()), MAX_TOKENS, Json.string(prompt), optionalFields(system));
+            var headers = new LinkedHashMap<String, String>();
+            headers.put("content-type", "application/json");
+            headers.put("x-api-key", apiKey());
+            headers.put("anthropic-version", version());
+            workspaceId().ifPresent(id -> headers.put("anthropic-workspace-id", id));
+            return new Request(endpoint, headers, body);
+        }
+
+        /// The fields a request carries only when configured, each led by the separator that
+        /// attaches it to the `messages` line; empty when none is set.
+        String optionalFields(String system) {
+            return Stream.of(
+                    system.isBlank() ? Optional.<String>empty() : Optional.of("\"system\": " + Json.string(system)),
+                    thinking().map(mode -> "\"thinking\": {\"type\": %s}".formatted(Json.string(mode))),
+                    effort().map(effort -> "\"output_config\": {\"effort\": %s}".formatted(Json.string(effort))))
+                    .flatMap(Optional::stream)
+                    .map(field -> ",\n  " + field)
+                    .collect(Collectors.joining());
+        }
+
+        Optional<String> optional(String key) {
+            var value = properties.getProperty(key);
+            return value == null || value.isBlank() ? Optional.empty() : Optional.of(value.trim());
+        }
+
+        String required(String key) {
+            return optional(key).orElseThrow(() -> new IllegalStateException(
+                    "missing configuration: %s (set it in ~/.%s/app.properties, ./app.properties or as -D%s)"
+                            .formatted(key, Control.APP_NAME, key)));
+        }
+
+        Duration duration(String key, Duration fallback) {
+            return optional(key).map(Duration::parse).orElse(fallback);
+        }
+    }
+
+    record Request(URI endpoint, Map<String, String> headers, String body) {}
+
+    /// The HTTP answer. The text blocks are located by scanning for the unescaped
+    /// `"type":"text"` marker: inside a JSON string every quote is escaped, so the marker can
+    /// only occur between fields, never within the model's own output.
+    record Answer(int status, String body) {
+
+        static final Pattern INPUT_TOKENS = Pattern.compile("\"input_tokens\":(\\d+)");
+        static final Pattern OUTPUT_TOKENS = Pattern.compile("\"output_tokens\":(\\d+)");
+        static final Pattern STOP_REASON = Pattern.compile("\"stop_reason\":\"([^\"]*)\"");
+        static final Pattern MODEL = Pattern.compile("\"model\":\"([^\"]*)\"");
+
+        boolean ok() {
+            return status == 200;
+        }
+
+        String text() {
+            var texts = new ArrayList<String>();
+            var marker = "\"type\":\"text\"";
+            var from = body.indexOf(marker);
+            while (from >= 0) {
+                var start = body.indexOf("\"text\":\"", from + marker.length());
+                if (start < 0) {
+                    break;
+                }
+                texts.add(Json.readString(body, start + "\"text\":\"".length()));
+                from = body.indexOf(marker, start);
+            }
+            return texts.isEmpty() ? body : String.join("\n", texts);
+        }
+
+        String summary() {
+            return "served by %s, stop_reason=%s, in=%s out=%s".formatted(
+                    group(MODEL), group(STOP_REASON), group(INPUT_TOKENS), group(OUTPUT_TOKENS));
+        }
+
+        String group(Pattern pattern) {
+            var matcher = pattern.matcher(body);
+            return matcher.find() ? matcher.group(1) : "?";
+        }
+    }
+
+    interface Json {
+
+        static String string(String value) {
+            return "\"" + escape(value) + "\"";
+        }
+
+        static String escape(String value) {
+            var out = new StringBuilder(value.length() + 16);
+            for (var c : value.toCharArray()) {
+                switch (c) {
+                    case '"' -> out.append("\\\"");
+                    case '\\' -> out.append("\\\\");
+                    case '\n' -> out.append("\\n");
+                    case '\r' -> out.append("\\r");
+                    case '\t' -> out.append("\\t");
+                    case '\b' -> out.append("\\b");
+                    case '\f' -> out.append("\\f");
+                    default -> {
+                        if (c < 0x20) {
+                            out.append("\\u%04x".formatted((int) c));
+                        } else {
+                            out.append(c);
+                        }
+                    }
+                }
+            }
+            return out.toString();
+        }
+
+        /// Decodes the JSON string starting right after its opening quote.
+        static String readString(String json, int start) {
+            var out = new StringBuilder();
+            for (var i = start; i < json.length(); i++) {
+                var c = json.charAt(i);
+                if (c == '"') {
+                    return out.toString();
+                }
+                if (c != '\\') {
+                    out.append(c);
+                    continue;
+                }
+                var escaped = json.charAt(++i);
+                switch (escaped) {
+                    case 'n' -> out.append('\n');
+                    case 'r' -> out.append('\r');
+                    case 't' -> out.append('\t');
+                    case 'b' -> out.append('\b');
+                    case 'f' -> out.append('\f');
+                    case 'u' -> {
+                        out.append((char) Integer.parseInt(json, i + 1, i + 5, 16));
+                        i += 4;
+                    }
+                    default -> out.append(escaped);
+                }
+            }
+            return out.toString();
+        }
+    }
+}
+
+void main(String... args) throws Exception {
+    Boundary.ask(List.of(args));
+}
