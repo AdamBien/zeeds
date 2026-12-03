@@ -1,13 +1,14 @@
 #!/usr/bin/env -S java --source 25
 
 String name = MethodHandles.lookup().lookupClass().getName();
-String version = "2026-12-03.1";
+String version = "2026-12-03.2";
 
 static final String PROPERTIES_FILE = "app.properties";
 static final String SOURCE_KEY = "source";
 static final String FILES_KEY = "files";
 static final String MOVE_OPTION = "-move";
 static final String FORCE_OPTION = "-force";
+static final String REVERSE_OPTION = "-reverse";
 
 enum Transfer {
     COPY("Copied"), MOVE("Moved");
@@ -40,10 +41,19 @@ record FileSet(Path source, List<Path> files) {
         }
         return new FileSet(Path.of(source).toAbsolutePath().normalize(), files);
     }
+}
 
-    List<String> missing() {
-        return this.files.stream()
-                .map(this.source::resolve)
+record Direction(Path from, Path to) {
+
+    static Direction of(FileSet fileSet, Path current, List<String> arguments) {
+        return arguments.contains(REVERSE_OPTION)
+                ? new Direction(current, fileSet.source())
+                : new Direction(fileSet.source(), current);
+    }
+
+    List<String> missing(List<Path> files) {
+        return files.stream()
+                .map(this.from::resolve)
                 .filter(file -> !Files.isRegularFile(file))
                 .map(Path::toString)
                 .toList();
@@ -64,9 +74,9 @@ Properties loadProperties() throws IOException {
     return properties;
 }
 
-String transfer(FileSet fileSet, Path file, Path destination, Transfer transfer, boolean force) throws IOException {
-    var from = fileSet.source().resolve(file);
-    var to = destination.resolve(file);
+String transfer(Direction direction, Path file, Transfer transfer, boolean force) throws IOException {
+    var from = direction.from().resolve(file);
+    var to = direction.to().resolve(file);
     if (Files.exists(to) && !force) {
         return "Skipped (exists, use " + FORCE_OPTION + "): " + to;
     }
@@ -85,9 +95,10 @@ void main(String... args) throws Exception {
         IO.println("""
                 Usage: %s [options]
                   Copies a preconfigured set of files from a configured source into the current folder.
-                  Relative paths in the set are preserved below the current folder.
+                  Relative paths in the set are preserved below the destination folder.
+                  -reverse  Copy from the current folder back into the configured source
                   -move     Move the files instead of copying them
-                  -force    Overwrite files that already exist in the current folder
+                  -force    Overwrite files that already exist in the destination folder
                   -help     Show this help
                   -version  Show version
 
@@ -116,19 +127,20 @@ void main(String... args) throws Exception {
         System.err.println("Source is not a directory: " + fileSet.source());
         System.exit(1);
     }
-    var destination = Path.of("").toAbsolutePath().normalize();
-    if (destination.equals(fileSet.source())) {
-        System.err.println("Current folder is the configured source: " + destination);
+    var current = Path.of("").toAbsolutePath().normalize();
+    if (current.equals(fileSet.source())) {
+        System.err.println("Current folder is the configured source: " + current);
         System.exit(1);
     }
-    var missing = fileSet.missing();
+    var direction = Direction.of(fileSet, current, arguments);
+    var missing = direction.missing(fileSet.files());
     if (!missing.isEmpty()) {
-        System.err.println("Not a regular file in source:\n  " + String.join("\n  ", missing));
+        System.err.println("Not a regular file in " + direction.from() + ":\n  " + String.join("\n  ", missing));
         System.exit(1);
     }
     var transfer = Transfer.from(arguments);
     var force = arguments.contains(FORCE_OPTION);
     for (var file : fileSet.files()) {
-        IO.println(transfer(fileSet, file, destination, transfer, force));
+        IO.println(transfer(direction, file, transfer, force));
     }
 }
