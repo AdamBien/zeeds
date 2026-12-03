@@ -1,0 +1,134 @@
+#!/usr/bin/env -S java --source 25
+
+String name = MethodHandles.lookup().lookupClass().getName();
+String version = "2026-12-03.1";
+
+static final String PROPERTIES_FILE = "app.properties";
+static final String SOURCE_KEY = "source";
+static final String FILES_KEY = "files";
+static final String MOVE_OPTION = "-move";
+static final String FORCE_OPTION = "-force";
+
+enum Transfer {
+    COPY("Copied"), MOVE("Moved");
+
+    String pastTense;
+
+    Transfer(String pastTense) {
+        this.pastTense = pastTense;
+    }
+
+    static Transfer from(List<String> arguments) {
+        return arguments.contains(MOVE_OPTION) ? MOVE : COPY;
+    }
+}
+
+record FileSet(Path source, List<Path> files) {
+
+    static FileSet from(Properties properties) {
+        var source = properties.getProperty(SOURCE_KEY, "").strip();
+        if (source.isEmpty()) {
+            throw new IllegalArgumentException("Missing '" + SOURCE_KEY + "' in " + PROPERTIES_FILE);
+        }
+        var files = Stream.of(properties.getProperty(FILES_KEY, "").split(","))
+                .map(String::strip)
+                .filter(entry -> !entry.isEmpty())
+                .map(Path::of)
+                .toList();
+        if (files.isEmpty()) {
+            throw new IllegalArgumentException("Missing '" + FILES_KEY + "' in " + PROPERTIES_FILE);
+        }
+        return new FileSet(Path.of(source).toAbsolutePath().normalize(), files);
+    }
+
+    List<String> missing() {
+        return this.files.stream()
+                .map(this.source::resolve)
+                .filter(file -> !Files.isRegularFile(file))
+                .map(Path::toString)
+                .toList();
+    }
+}
+
+Properties loadProperties() throws IOException {
+    var properties = new Properties();
+    var globalConfig = Path.of(System.getProperty("user.home"), "." + name, PROPERTIES_FILE);
+    var localConfig = Path.of(PROPERTIES_FILE);
+    for (var config : List.of(globalConfig, localConfig)) {
+        if (Files.exists(config)) {
+            try (var reader = Files.newBufferedReader(config)) {
+                properties.load(reader);
+            }
+        }
+    }
+    return properties;
+}
+
+String transfer(FileSet fileSet, Path file, Path destination, Transfer transfer, boolean force) throws IOException {
+    var from = fileSet.source().resolve(file);
+    var to = destination.resolve(file);
+    if (Files.exists(to) && !force) {
+        return "Skipped (exists, use " + FORCE_OPTION + "): " + to;
+    }
+    Files.createDirectories(to.getParent());
+    switch (transfer) {
+        case COPY -> Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+        case MOVE -> Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+    }
+    return transfer.pastTense + " " + from + " -> " + to;
+}
+
+void main(String... args) throws Exception {
+    IO.println(name + " " + version);
+    var arguments = List.of(args);
+    if (arguments.contains("-help")) {
+        IO.println("""
+                Usage: %s [options]
+                  Copies a preconfigured set of files from a configured source into the current folder.
+                  Relative paths in the set are preserved below the current folder.
+                  -move     Move the files instead of copying them
+                  -force    Overwrite files that already exist in the current folder
+                  -help     Show this help
+                  -version  Show version
+
+                Configuration (each overwrites the previous):
+                  $HOME/.%s/%s
+                  ./%s
+
+                Keys:
+                  %s=/path/to/source/folder
+                  %s=README.md,docs/intro.md,build.sh
+                """.formatted(name, name, PROPERTIES_FILE, PROPERTIES_FILE, SOURCE_KEY, FILES_KEY));
+        return;
+    }
+    if (arguments.contains("-version")) {
+        return;
+    }
+    FileSet fileSet;
+    try {
+        fileSet = FileSet.from(loadProperties());
+    } catch (IllegalArgumentException e) {
+        System.err.println(e.getMessage() + " (see -help)");
+        System.exit(1);
+        return;
+    }
+    if (!Files.isDirectory(fileSet.source())) {
+        System.err.println("Source is not a directory: " + fileSet.source());
+        System.exit(1);
+    }
+    var destination = Path.of("").toAbsolutePath().normalize();
+    if (destination.equals(fileSet.source())) {
+        System.err.println("Current folder is the configured source: " + destination);
+        System.exit(1);
+    }
+    var missing = fileSet.missing();
+    if (!missing.isEmpty()) {
+        System.err.println("Not a regular file in source:\n  " + String.join("\n  ", missing));
+        System.exit(1);
+    }
+    var transfer = Transfer.from(arguments);
+    var force = arguments.contains(FORCE_OPTION);
+    for (var file : fileSet.files()) {
+        IO.println(transfer(fileSet, file, destination, transfer, force));
+    }
+}
