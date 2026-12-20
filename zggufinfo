@@ -1,0 +1,351 @@
+#!/usr/bin/env -S java --source 25
+
+interface Boundary {
+
+    String NAME = MethodHandles.lookup().lookupClass().getEnclosingClass().getName();
+    String VERSION = "2026-12-20.1";
+    String STDIN = "stdin";
+    String FULL = "-full";
+
+    static void printMetadata(List<String> arguments) {
+        IO.println(NAME + " " + VERSION);
+        if (arguments.contains("-version")) {
+            return;
+        }
+        var files = arguments.stream()
+                .filter(Predicate.not(FULL::equals))
+                .toList();
+        if (arguments.contains("-help") || (files.isEmpty() && isTerminal())) {
+            IO.println("""
+                    Usage: %1$s [-full] <file.gguf>...
+                           cat <file.gguf> | %1$s [-full]
+                      Prints the metadata of GGUF model files: format version, byte order,
+                      tensor count and every metadata key-value pair as key: type = value.
+                      Reads the header only, so the size of the model does not matter and
+                      the beginning of a file is sufficient: head -c 16M <file.gguf> | %1$s
+                      Supports the GGUF versions 1 to 3 in little- and big-endian byte order.
+                      Long strings and arrays are abbreviated.
+                      -full     Print strings and arrays completely
+                      -help     Show this help
+                      -version  Show version
+                    """.formatted(NAME));
+            return;
+        }
+        var limits = arguments.contains(FULL) ? Entity.Limits.NONE : Entity.Limits.BRIEF;
+        var printed = files.isEmpty()
+                ? print(STDIN, () -> Control.headerOf(System.in), limits)
+                : files.stream()
+                        .map(Path::of)
+                        .map(file -> print(file, limits))
+                        .reduce(true, Boolean::logicalAnd);
+        if (!printed) {
+            System.exit(1);
+        }
+    }
+
+    static boolean isTerminal() {
+        return System.console() != null && System.console().isTerminal();
+    }
+
+    static boolean print(Path file, Entity.Limits limits) {
+        if (!Files.isRegularFile(file)) {
+            System.err.println("Error: not a file: " + file);
+            return false;
+        }
+        return print(file.toString(), () -> Control.headerOf(file), limits);
+    }
+
+    static boolean print(String source, Supplier<Entity.Header> header, Entity.Limits limits) {
+        try {
+            IO.println(header.get().describe(source, limits));
+            return true;
+        } catch (IllegalArgumentException | UncheckedIOException invalid) {
+            System.err.println("Error: %s: %s".formatted(source, invalid.getMessage()));
+            return false;
+        }
+    }
+}
+
+interface Control {
+
+    String MAGIC = "GGUF";
+    int BUFFER_SIZE = 1 << 16;
+
+    static Entity.Header headerOf(Path file) {
+        try (var content = new BufferedInputStream(Files.newInputStream(file), BUFFER_SIZE)) {
+            return headerOf(content);
+        } catch (IOException unreadable) {
+            throw new UncheckedIOException("cannot read " + file, unreadable);
+        }
+    }
+
+    static Entity.Header headerOf(InputStream content) {
+        if (!MAGIC.equals(new String(read(content, MAGIC.length()), StandardCharsets.ISO_8859_1))) {
+            throw new IllegalArgumentException("not a GGUF file, the magic number %s is missing".formatted(MAGIC));
+        }
+        var format = Entity.Format.of(buffer(content, Integer.BYTES, ByteOrder.LITTLE_ENDIAN).getInt());
+        if (!format.isSupported()) {
+            throw new IllegalArgumentException("unsupported GGUF version: " + Integer.toUnsignedString(format.version()));
+        }
+        var tensorCount = count(content, format);
+        var metadataCount = count(content, format);
+        return new Entity.Header(format, tensorCount, repeat(metadataCount, () -> metadata(content, format)));
+    }
+
+    static Entity.Metadata metadata(InputStream content, Entity.Format format) {
+        var key = string(content, format);
+        return new Entity.Metadata(key, value(content, format, valueType(content, format)));
+    }
+
+    static Entity.Value value(InputStream content, Entity.Format format, Entity.ValueType type) {
+        return switch (type) {
+            case STRING -> new Entity.Text(string(content, format));
+            case ARRAY -> array(content, format);
+            default -> new Entity.Scalar(type, type.text.apply(buffer(content, type.size, format.order())));
+        };
+    }
+
+    static Entity.Array array(InputStream content, Entity.Format format) {
+        var elementType = valueType(content, format);
+        var length = count(content, format);
+        return new Entity.Array(elementType, repeat(length, () -> value(content, format, elementType)));
+    }
+
+    static Entity.ValueType valueType(InputStream content, Entity.Format format) {
+        return Entity.ValueType.of(buffer(content, Integer.BYTES, format.order()).getInt());
+    }
+
+    static String string(InputStream content, Entity.Format format) {
+        var length = count(content, format);
+        if (length > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("string of %d bytes exceeds the supported length".formatted(length));
+        }
+        return new String(bytes(content, (int) length), StandardCharsets.UTF_8);
+    }
+
+    static long count(InputStream content, Entity.Format format) {
+        var count = format.hasNarrowCounts()
+                ? Integer.toUnsignedLong(buffer(content, Integer.BYTES, format.order()).getInt())
+                : buffer(content, Long.BYTES, format.order()).getLong();
+        if (count < 0) {
+            throw new IllegalArgumentException("count %s exceeds the supported range".formatted(Long.toUnsignedString(count)));
+        }
+        return count;
+    }
+
+    // not sized on purpose: a corrupt count runs into the end of the data instead of allocating the claimed size
+    static <T> List<T> repeat(long count, Supplier<T> reader) {
+        return Stream.generate(reader)
+                .limit(count)
+                .toList();
+    }
+
+    static ByteBuffer buffer(InputStream content, int size, ByteOrder order) {
+        return ByteBuffer.wrap(bytes(content, size)).order(order);
+    }
+
+    static byte[] bytes(InputStream content, int size) {
+        var bytes = read(content, size);
+        if (bytes.length < size) {
+            throw new IllegalArgumentException("truncated GGUF data: %d bytes expected, %d found".formatted(size, bytes.length));
+        }
+        return bytes;
+    }
+
+    static byte[] read(InputStream content, int size) {
+        try {
+            return content.readNBytes(size);
+        } catch (IOException unreadable) {
+            throw new UncheckedIOException("cannot read GGUF data", unreadable);
+        }
+    }
+}
+
+interface Entity {
+
+    record Header(Format format, long tensorCount, List<Metadata> metadata) {
+
+        static final String REPORT = """
+                File:      %s
+                Format:    GGUF version %d, %s
+                Tensors:   %d
+                Metadata:  %d key-value pairs
+
+                %s""";
+
+        String describe(String source, Limits limits) {
+            var pairs = metadata.stream()
+                    .map(pair -> pair.describe(limits))
+                    .collect(Collectors.joining(System.lineSeparator()));
+            return REPORT.formatted(source, format.version(), format.byteOrder(), tensorCount, metadata.size(), pairs);
+        }
+    }
+
+    record Format(int version, ByteOrder order) {
+
+        static final int FIRST_VERSION = 1;
+        static final int LATEST_VERSION = 3;
+        static final int LOWER_HALF = 0xFFFF;
+
+        // the format carries no byte order flag: a version fits into 16 bits,
+        // so an empty lower half of the little-endian read reveals a big-endian file
+        static Format of(int littleEndianVersion) {
+            if ((littleEndianVersion & LOWER_HALF) == 0) {
+                return new Format(Integer.reverseBytes(littleEndianVersion), ByteOrder.BIG_ENDIAN);
+            }
+            return new Format(littleEndianVersion, ByteOrder.LITTLE_ENDIAN);
+        }
+
+        boolean isSupported() {
+            return version >= FIRST_VERSION && version <= LATEST_VERSION;
+        }
+
+        // version 1 stores counts and lengths as uint32, later versions as uint64
+        boolean hasNarrowCounts() {
+            return version == FIRST_VERSION;
+        }
+
+        String byteOrder() {
+            return order == ByteOrder.BIG_ENDIAN ? "big-endian" : "little-endian";
+        }
+    }
+
+    record Metadata(String key, Value value) {
+
+        String describe(Limits limits) {
+            return "%s: %s = %s".formatted(key, value.type(), value.describe(limits));
+        }
+    }
+
+    record Limits(int characters, int elements) {
+
+        static final Limits BRIEF = new Limits(100, 8);
+        static final Limits NONE = new Limits(Integer.MAX_VALUE, Integer.MAX_VALUE);
+    }
+
+    sealed interface Value {
+
+        String type();
+
+        String describe(Limits limits);
+    }
+
+    record Scalar(ValueType valueType, String text) implements Value {
+
+        public String type() {
+            return valueType.label();
+        }
+
+        public String describe(Limits limits) {
+            return text;
+        }
+    }
+
+    record Text(String content) implements Value {
+
+        public String type() {
+            return ValueType.STRING.label();
+        }
+
+        public String describe(Limits limits) {
+            if (content.length() <= limits.characters()) {
+                return quote(content);
+            }
+            return "%s... (%d characters)".formatted(quote(beginning(limits.characters())), content.length());
+        }
+
+        String beginning(int characters) {
+            var splitsSurrogatePair = Character.isHighSurrogate(content.charAt(characters - 1));
+            return content.substring(0, splitsSurrogatePair ? characters - 1 : characters);
+        }
+
+        static String quote(String content) {
+            return content.chars()
+                    .mapToObj(Text::escape)
+                    .collect(Collectors.joining("", "\"", "\""));
+        }
+
+        static String escape(int character) {
+            return switch (character) {
+                case '"' -> "\\\"";
+                case '\\' -> "\\\\";
+                case '\n' -> "\\n";
+                case '\r' -> "\\r";
+                case '\t' -> "\\t";
+                default -> Character.isISOControl(character) ? "\\u%04x".formatted(character) : Character.toString(character);
+            };
+        }
+    }
+
+    record Array(ValueType elementType, List<Value> elements) implements Value {
+
+        public String type() {
+            return "%s[%s], %d elements".formatted(ValueType.ARRAY.label(), elementType.label(), elements.size());
+        }
+
+        public String describe(Limits limits) {
+            var abbreviated = elements.size() > limits.elements();
+            return elements.stream()
+                    .limit(limits.elements())
+                    .map(element -> element.describe(limits))
+                    .collect(Collectors.joining(", ", "[", abbreviated ? ", ...]" : "]"));
+        }
+    }
+
+    // the declaration order equals the gguf_metadata_value_type code
+    enum ValueType {
+
+        UINT8(Byte.BYTES, buffer -> Integer.toString(Byte.toUnsignedInt(buffer.get()))),
+        INT8(Byte.BYTES, buffer -> Byte.toString(buffer.get())),
+        UINT16(Short.BYTES, buffer -> Integer.toString(Short.toUnsignedInt(buffer.getShort()))),
+        INT16(Short.BYTES, buffer -> Short.toString(buffer.getShort())),
+        UINT32(Integer.BYTES, buffer -> Integer.toUnsignedString(buffer.getInt())),
+        INT32(Integer.BYTES, buffer -> Integer.toString(buffer.getInt())),
+        FLOAT32(Float.BYTES, buffer -> Float.toString(buffer.getFloat())),
+        BOOL(Byte.BYTES, buffer -> bool(buffer.get())),
+        STRING,
+        ARRAY,
+        UINT64(Long.BYTES, buffer -> Long.toUnsignedString(buffer.getLong())),
+        INT64(Long.BYTES, buffer -> Long.toString(buffer.getLong())),
+        FLOAT64(Double.BYTES, buffer -> Double.toString(buffer.getDouble()));
+
+        final int size;
+        final Function<ByteBuffer, String> text;
+
+        ValueType(int size, Function<ByteBuffer, String> text) {
+            this.size = size;
+            this.text = text;
+        }
+
+        ValueType() {
+            this(0, ValueType::variableLength);
+        }
+
+        static ValueType of(int code) {
+            if (code < 0 || code >= values().length) {
+                throw new IllegalArgumentException("unknown metadata value type: " + Integer.toUnsignedString(code));
+            }
+            return values()[code];
+        }
+
+        static String bool(byte value) {
+            return switch (value) {
+                case 0 -> "false";
+                case 1 -> "true";
+                default -> throw new IllegalArgumentException("invalid bool value: " + value);
+            };
+        }
+
+        static String variableLength(ByteBuffer content) {
+            throw new UnsupportedOperationException("strings and arrays have no fixed-size representation");
+        }
+
+        String label() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+}
+
+void main(String... args) throws Exception {
+    Boundary.printMetadata(List.of(args));
+}
