@@ -1,0 +1,439 @@
+#!/usr/bin/env -S java --source 25
+
+interface Boundary {
+
+    String NAME = MethodHandles.lookup().lookupClass().getEnclosingClass().getName();
+    String VERSION = "2026-12-19.1";
+    String STDIN = "stdin";
+
+    static void printAudioInformation(List<String> arguments) throws IOException {
+        IO.println(NAME + " " + VERSION);
+        if (arguments.contains("-version")) {
+            return;
+        }
+        if (arguments.contains("-help") || (arguments.isEmpty() && isTerminal())) {
+            IO.println("""
+                    Usage: %1$s <file.mp3>...
+                           cat <file.mp3> | %1$s
+                      Prints the audio metadata of MP3 files, similar to afinfo on macOS:
+                      channels, sample rate, MPEG version and layer, duration, audio bytes,
+                      audio packets, bit rate, maximum packet size, audio data offset
+                      and the encoder delay and padding (priming and remainder frames).
+                      Every frame is scanned, so duration and bit rate are exact,
+                      also for VBR files without a Xing header.
+                      -help     Show this help
+                      -version  Show version
+                    """.formatted(NAME));
+            return;
+        }
+        var printed = arguments.isEmpty()
+                ? print(STDIN, ByteBuffer.wrap(System.in.readAllBytes()))
+                : arguments.stream()
+                        .map(Path::of)
+                        .map(Boundary::print)
+                        .reduce(true, Boolean::logicalAnd);
+        if (!printed) {
+            System.exit(1);
+        }
+    }
+
+    static boolean isTerminal() {
+        return System.console() != null && System.console().isTerminal();
+    }
+
+    static boolean print(Path file) {
+        if (!Files.isRegularFile(file)) {
+            System.err.println("Error: not a file: " + file);
+            return false;
+        }
+        return print(file.toString(), Control.contentOf(file));
+    }
+
+    static boolean print(String source, ByteBuffer content) {
+        var audio = Control.audioOf(content);
+        audio.map(found -> found.describe(source))
+                .ifPresentOrElse(IO::println, () -> System.err.println("Error: no MPEG audio frames found in " + source));
+        return audio.isPresent();
+    }
+}
+
+interface Control {
+
+    String ID3V2_TAG = "ID3";
+    int ID3V2_HEADER_SIZE = 10;
+    int ID3V2_FOOTER_FLAG = 0x10;
+    List<String> XING_TAGS = List.of("Xing", "Info");
+    List<Integer> XING_FIELD_SIZES = List.of(4, 4, 100, 4);
+    String VBRI_TAG = "VBRI";
+    int VBRI_OFFSET = 36;
+    int TAG_LENGTH = 4;
+    int LAME_DELAYS_OFFSET = 21;
+
+    static ByteBuffer contentOf(Path file) {
+        try (var channel = FileChannel.open(file)) {
+            return channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size());
+        } catch (IOException unreadable) {
+            throw new UncheckedIOException("cannot read " + file, unreadable);
+        }
+    }
+
+    static Optional<Entity.Audio> audioOf(ByteBuffer content) {
+        return synchronize(content, id3v2Size(content))
+                .map(first -> audioOf(content, first));
+    }
+
+    static Entity.Audio audioOf(ByteBuffer content, Entity.Frame first) {
+        var start = isEncoderInformation(content, first) ? frameAt(content, first.end()).orElseThrow() : first;
+        var padding = paddingOf(content, first);
+        return frames(content, start)
+                .collect(Collectors.teeing(
+                        Collectors.summarizingInt(Entity.Frame::size),
+                        Collectors.summarizingInt(Entity.Frame::bitRate),
+                        (sizes, bitRates) -> new Entity.Audio(start.header(), start.offset(), sizes, bitRates, padding)));
+    }
+
+    static Stream<Entity.Frame> frames(ByteBuffer content, Entity.Frame first) {
+        return Stream.iterate(first, Objects::nonNull, frame -> following(content, frame).orElse(null));
+    }
+
+    static Optional<Entity.Frame> following(ByteBuffer content, Entity.Frame frame) {
+        return frameAt(content, frame.end())
+                .or(() -> synchronize(content, frame.end()))
+                .filter(frame::isCompatibleWith);
+    }
+
+    static Optional<Entity.Frame> synchronize(ByteBuffer content, int from) {
+        return IntStream.range(from, content.limit())
+                .mapToObj(offset -> frameAt(content, offset))
+                .flatMap(Optional::stream)
+                .filter(frame -> isFollowedByFrame(content, frame))
+                .findFirst();
+    }
+
+    static boolean isFollowedByFrame(ByteBuffer content, Entity.Frame frame) {
+        return frameAt(content, frame.end())
+                .filter(frame::isCompatibleWith)
+                .isPresent();
+    }
+
+    static Optional<Entity.Frame> frameAt(ByteBuffer content, int offset) {
+        if (offset + Entity.FrameHeader.SIZE > content.limit()) {
+            return Optional.empty();
+        }
+        return Entity.FrameHeader.of(content.getInt(offset))
+                .map(header -> new Entity.Frame(offset, header))
+                .filter(frame -> frame.end() <= content.limit());
+    }
+
+    static int id3v2Size(ByteBuffer content) {
+        if (content.limit() < ID3V2_HEADER_SIZE || !ID3V2_TAG.equals(text(content, 0, ID3V2_TAG.length()))) {
+            return 0;
+        }
+        var footer = (content.get(5) & ID3V2_FOOTER_FLAG) != 0 ? ID3V2_HEADER_SIZE : 0;
+        return ID3V2_HEADER_SIZE + syncSafe(content.getInt(6)) + footer;
+    }
+
+    static int syncSafe(int bits) {
+        return (bits & 0x7F000000) >> 3 | (bits & 0x7F0000) >> 2 | (bits & 0x7F00) >> 1 | bits & 0x7F;
+    }
+
+    static boolean isEncoderInformation(ByteBuffer content, Entity.Frame frame) {
+        return isXing(content, frame) || VBRI_TAG.equals(text(content, frame.offset() + VBRI_OFFSET, TAG_LENGTH));
+    }
+
+    static boolean isXing(ByteBuffer content, Entity.Frame frame) {
+        return XING_TAGS.contains(text(content, xingOffset(frame), TAG_LENGTH));
+    }
+
+    static int xingOffset(Entity.Frame frame) {
+        return frame.offset() + Entity.FrameHeader.SIZE + frame.header().sideInformationSize();
+    }
+
+    static Entity.Padding paddingOf(ByteBuffer content, Entity.Frame frame) {
+        if (!isXing(content, frame)) {
+            return Entity.Padding.NONE;
+        }
+        var flags = xingOffset(frame) + TAG_LENGTH;
+        var delays = flags + Integer.BYTES + xingFieldsSize(content.getInt(flags)) + LAME_DELAYS_OFFSET;
+        if (delays + Entity.Padding.SIZE > frame.end()) {
+            return Entity.Padding.NONE;
+        }
+        return Entity.Padding.of(content.getInt(delays - 1));
+    }
+
+    static int xingFieldsSize(int flags) {
+        return IntStream.range(0, XING_FIELD_SIZES.size())
+                .filter(bit -> (flags & 1 << bit) != 0)
+                .map(XING_FIELD_SIZES::get)
+                .sum();
+    }
+
+    static String text(ByteBuffer content, int offset, int length) {
+        if (offset + length > content.limit()) {
+            return "";
+        }
+        var bytes = new byte[length];
+        content.get(offset, bytes);
+        return new String(bytes, StandardCharsets.ISO_8859_1);
+    }
+}
+
+interface Entity {
+
+    List<Integer> LOW_SAMPLING_KBPS = List.of(0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160);
+
+    record Audio(FrameHeader format, int offset, IntSummaryStatistics packetSizes, IntSummaryStatistics bitRates, Padding padding) {
+
+        static final String REPORT = """
+                File:           %s
+                Data format:    %d ch, %d Hz, %s %s, %s, %s, %d frames/packet
+                estimated duration: %.6f sec
+                audio bytes: %d
+                audio packets: %d
+                bit rate: %d bits per second
+                maximum packet size: %d
+                audio data file offset: %d
+                audio %d valid frames + %d priming + %d remainder = %d""";
+
+        long frames() {
+            return packetSizes.getCount() * format.samples();
+        }
+
+        long validFrames() {
+            return frames() - padding.priming() - padding.remainder();
+        }
+
+        double seconds() {
+            return (double) validFrames() / format.sampleRate();
+        }
+
+        boolean isConstantBitRate() {
+            return bitRates.getMin() == bitRates.getMax();
+        }
+
+        long bitRate() {
+            if (isConstantBitRate()) {
+                return bitRates.getMax();
+            }
+            return Math.round(packetSizes.getSum() * 8.0 * format.sampleRate() / frames());
+        }
+
+        String describe(String source) {
+            // Locale.ROOT keeps the decimal point, the default locale may print a comma
+            return String.format(Locale.ROOT, REPORT,
+                    source,
+                    format.channelMode().channels, format.sampleRate(), format.version().label, format.layer().label,
+                    format.channelMode().label, isConstantBitRate() ? "CBR" : "VBR", format.samples(),
+                    seconds(),
+                    packetSizes.getSum(),
+                    packetSizes.getCount(),
+                    bitRate(),
+                    packetSizes.getMax(),
+                    offset,
+                    validFrames(), padding.priming(), padding.remainder(), frames());
+        }
+    }
+
+    record Frame(int offset, FrameHeader header) {
+
+        int size() {
+            return header.size();
+        }
+
+        int end() {
+            return offset + header.size();
+        }
+
+        int bitRate() {
+            return header.bitRate();
+        }
+
+        boolean isCompatibleWith(Frame other) {
+            return header.isCompatibleWith(other.header);
+        }
+    }
+
+    record FrameHeader(Version version, Layer layer, int bitRate, int sampleRate, boolean padded, ChannelMode channelMode) {
+
+        static final int SIZE = Integer.BYTES;
+        static final int SYNC = 0xFFE00000;
+        static final int RESERVED_VERSION = 0b01;
+        static final int RESERVED_LAYER = 0b00;
+        static final int FREE_BIT_RATE = 0b0000;
+        static final int BAD_BIT_RATE = 0b1111;
+        static final int RESERVED_SAMPLE_RATE = 0b11;
+
+        static Optional<FrameHeader> of(int bits) {
+            if (!isFrameHeader(bits)) {
+                return Optional.empty();
+            }
+            var version = Version.of(Field.VERSION.of(bits));
+            var layer = Layer.of(Field.LAYER.of(bits));
+            return Optional.of(new FrameHeader(version, layer,
+                    layer.bitRate(version, Field.BIT_RATE.of(bits)),
+                    version.sampleRates.get(Field.SAMPLE_RATE.of(bits)),
+                    Field.PADDING.of(bits) == 1,
+                    ChannelMode.of(Field.CHANNEL_MODE.of(bits))));
+        }
+
+        static boolean isFrameHeader(int bits) {
+            return (bits & SYNC) == SYNC
+                    && Field.VERSION.of(bits) != RESERVED_VERSION
+                    && Field.LAYER.of(bits) != RESERVED_LAYER
+                    && Field.BIT_RATE.of(bits) != FREE_BIT_RATE
+                    && Field.BIT_RATE.of(bits) != BAD_BIT_RATE
+                    && Field.SAMPLE_RATE.of(bits) != RESERVED_SAMPLE_RATE;
+        }
+
+        int samples() {
+            return layer.samples(version);
+        }
+
+        int size() {
+            var padding = padded ? 1 : 0;
+            return (samples() / (Byte.SIZE * layer.slotSize) * bitRate / sampleRate + padding) * layer.slotSize;
+        }
+
+        int sideInformationSize() {
+            var mono = channelMode == ChannelMode.MONO;
+            if (version == Version.MPEG_1) {
+                return mono ? 17 : 32;
+            }
+            return mono ? 9 : 17;
+        }
+
+        boolean isCompatibleWith(FrameHeader other) {
+            return version == other.version && layer == other.layer && sampleRate == other.sampleRate;
+        }
+    }
+
+    enum Field {
+
+        VERSION(19, 0b11),
+        LAYER(17, 0b11),
+        BIT_RATE(12, 0b1111),
+        SAMPLE_RATE(10, 0b11),
+        PADDING(9, 0b1),
+        CHANNEL_MODE(6, 0b11);
+
+        final int shift;
+        final int mask;
+
+        Field(int shift, int mask) {
+            this.shift = shift;
+            this.mask = mask;
+        }
+
+        int of(int header) {
+            return header >>> shift & mask;
+        }
+    }
+
+    enum Version {
+
+        MPEG_1("MPEG-1", List.of(44100, 48000, 32000)),
+        MPEG_2("MPEG-2", List.of(22050, 24000, 16000)),
+        MPEG_2_5("MPEG-2.5", List.of(11025, 12000, 8000));
+
+        final String label;
+        final List<Integer> sampleRates;
+
+        Version(String label, List<Integer> sampleRates) {
+            this.label = label;
+            this.sampleRates = sampleRates;
+        }
+
+        static Version of(int bits) {
+            return switch (bits) {
+                case 0b11 -> MPEG_1;
+                case 0b10 -> MPEG_2;
+                case 0b00 -> MPEG_2_5;
+                default -> throw new IllegalArgumentException("reserved MPEG version: " + bits);
+            };
+        }
+    }
+
+    enum Layer {
+
+        I("Layer I", 4, 384, 384,
+                List.of(0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448),
+                List.of(0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256)),
+        II("Layer II", 1, 1152, 1152,
+                List.of(0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384),
+                LOW_SAMPLING_KBPS),
+        III("Layer III", 1, 1152, 576,
+                List.of(0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
+                LOW_SAMPLING_KBPS);
+
+        final String label;
+        final int slotSize;
+        final int samples;
+        final int lowSamplingSamples;
+        final List<Integer> kbps;
+        final List<Integer> lowSamplingKbps;
+
+        Layer(String label, int slotSize, int samples, int lowSamplingSamples, List<Integer> kbps, List<Integer> lowSamplingKbps) {
+            this.label = label;
+            this.slotSize = slotSize;
+            this.samples = samples;
+            this.lowSamplingSamples = lowSamplingSamples;
+            this.kbps = kbps;
+            this.lowSamplingKbps = lowSamplingKbps;
+        }
+
+        static Layer of(int bits) {
+            return switch (bits) {
+                case 0b11 -> I;
+                case 0b10 -> II;
+                case 0b01 -> III;
+                default -> throw new IllegalArgumentException("reserved MPEG layer: " + bits);
+            };
+        }
+
+        int samples(Version version) {
+            return version == Version.MPEG_1 ? samples : lowSamplingSamples;
+        }
+
+        int bitRate(Version version, int index) {
+            var table = version == Version.MPEG_1 ? kbps : lowSamplingKbps;
+            return table.get(index) * 1000;
+        }
+    }
+
+    enum ChannelMode {
+
+        STEREO("stereo", 2),
+        JOINT_STEREO("joint stereo", 2),
+        DUAL_CHANNEL("dual channel", 2),
+        MONO("mono", 1);
+
+        final String label;
+        final int channels;
+
+        ChannelMode(String label, int channels) {
+            this.label = label;
+            this.channels = channels;
+        }
+
+        // the declaration order equals the value of the channel mode bits
+        static ChannelMode of(int bits) {
+            return values()[bits];
+        }
+    }
+
+    record Padding(int priming, int remainder) {
+
+        static final Padding NONE = new Padding(0, 0);
+        static final int SIZE = 3;
+        static final int BITS = 12;
+        static final int MASK = 0xFFF;
+
+        static Padding of(int bits) {
+            return new Padding(bits >>> BITS & MASK, bits & MASK);
+        }
+    }
+}
+
+void main(String... args) throws Exception {
+    Boundary.printAudioInformation(List.of(args));
+}
