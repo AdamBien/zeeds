@@ -25,6 +25,7 @@ interface Boundary {
                       the beginning of a file is sufficient: head -c 16M <file.gguf> | %1$s
                       Supports the GGUF versions 1 to 3 in little- and big-endian byte order.
                       Long strings and arrays are abbreviated.
+                      Specification: https://github.com/ggml-org/ggml/blob/master/docs/gguf.md
                       -full     Print strings and arrays completely
                       -help     Show this help
                       -version  Show version
