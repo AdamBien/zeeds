@@ -3,12 +3,12 @@
 interface Boundary {
 
     String NAME = MethodHandles.lookup().lookupClass().getEnclosingClass().getName();
-    String VERSION = "2026-12-20.1";
+    String VERSION = "2026-12-20.2";
     String STDIN = "stdin";
     String FULL = "-full";
 
     static void printMetadata(List<String> arguments) {
-        IO.println(NAME + " " + VERSION);
+        Log.info(NAME + " " + VERSION);
         if (arguments.contains("-version")) {
             return;
         }
@@ -16,7 +16,7 @@ interface Boundary {
                 .filter(Predicate.not(FULL::equals))
                 .toList();
         if (arguments.contains("-help") || (files.isEmpty() && isTerminal())) {
-            IO.println("""
+            Log.user("""
                     Usage: %1$s [-full] <file.gguf>...
                            cat <file.gguf> | %1$s [-full]
                       Prints the metadata of GGUF model files: format version, byte order,
@@ -49,7 +49,7 @@ interface Boundary {
 
     static boolean print(Path file, Entity.Limits limits) {
         if (!Files.isRegularFile(file)) {
-            System.err.println("Error: not a file: " + file);
+            Log.error("Error: not a file: " + file);
             return false;
         }
         return print(file.toString(), () -> Control.headerOf(file), limits);
@@ -57,10 +57,12 @@ interface Boundary {
 
     static boolean print(String source, Supplier<Entity.Header> header, Entity.Limits limits) {
         try {
-            IO.println(header.get().describe(source, limits));
+            var parsed = header.get();
+            Log.system(parsed.summary(source));
+            Log.user(parsed.pairs(limits));
             return true;
         } catch (IllegalArgumentException | UncheckedIOException invalid) {
-            System.err.println("Error: %s: %s".formatted(source, invalid.getMessage()));
+            Log.error("Error: %s: %s".formatted(source, invalid.getMessage()));
             return false;
         }
     }
@@ -165,19 +167,22 @@ interface Entity {
 
     record Header(Format format, long tensorCount, List<Metadata> metadata) {
 
-        static final String REPORT = """
+        // ends with a line break: printed as a line, it leaves an empty line before the pairs
+        static final String SUMMARY = """
                 File:      %s
                 Format:    GGUF version %d, %s
                 Tensors:   %d
                 Metadata:  %d key-value pairs
+                """;
 
-                %s""";
+        String summary(String source) {
+            return SUMMARY.formatted(source, format.version(), format.byteOrder(), tensorCount, metadata.size());
+        }
 
-        String describe(String source, Limits limits) {
-            var pairs = metadata.stream()
+        String pairs(Limits limits) {
+            return metadata.stream()
                     .map(pair -> pair.describe(limits))
                     .collect(Collectors.joining(System.lineSeparator()));
-            return REPORT.formatted(source, format.version(), format.byteOrder(), tensorCount, metadata.size(), pairs);
         }
     }
 
@@ -343,6 +348,63 @@ interface Entity {
         String label() {
             return name().toLowerCase(Locale.ROOT);
         }
+    }
+}
+
+/// Copied from zcl, https://github.com/AdamBien/zcl — zero-dependency colour logger by Adam Bien, trimmed to the levels this application uses.
+enum Log {
+
+    ERROR(Color.RED, System.err),
+    USER(Color.CYAN, System.out),
+    INFO(Color.GREEN, System.out),
+    SYSTEM(Color.BLUE, System.out);
+
+    private PrintStream out;
+
+    enum Color {
+        RED("\033[38;2;220;50;47m"),          // Solarized Red #dc322f
+        BLUE("\033[38;2;38;139;210m"),        // Solarized Blue #268bd2
+        CYAN("\033[38;2;42;161;152m"),        // Solarized Cyan #2aa198
+        GREEN("\033[38;2;133;153;0m");        // Solarized Green #859900
+
+        String code;
+
+        Color(String code) {
+            this.code = code;
+        }
+    }
+
+    private final String value;
+    private final static String RESET = "\u001B[0m";
+
+    private Log(Color color, PrintStream out) {
+        this.value = (color.code + "%s" + RESET);
+        this.out = out;
+    }
+
+    String formatted(String raw) {
+        return this.value.formatted(raw);
+    }
+
+    void out(String message) {
+        var colored = formatted(message);
+        this.out.println(colored);
+    }
+
+    static void error(String message) {
+        Log.ERROR.out(message);
+    }
+
+    static void user(String message) {
+        Log.USER.out(message);
+    }
+
+    static void info(String message) {
+        Log.INFO.out(message);
+    }
+
+    static void system(String message) {
+        Log.SYSTEM.out(message);
     }
 }
 
