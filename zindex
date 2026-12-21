@@ -21,242 +21,194 @@
  * Configuration based on https://github.com/AdamBien/zcfg
  */
 
-import java.io.IOException;
-import java.io.PrintStream;
-import java.io.StringReader;
-import java.net.URI;
-import java.nio.file.*;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.util.*;
-import java.util.stream.*;
+interface Boundary {
 
-static String APP_NAME = MethodHandles.lookup().lookupClass().getName();
-static String PROPERTIES_FILE = "app.properties";
-static String NAME_KEY = "name";
-static String NAME_DEFAULT = "index.md";
-static String IGNORE_KEY = "ignore";
-static String IGNORE_DEFAULT = ".git,.DS_Store,.class";
-static String SYSTEM_PROPERTY_PREFIX = "-D";
+    String NAME = MethodHandles.lookup().lookupClass().getEnclosingClass().getName();
+    String VERSION = "2026-12-21.2";
+    String SYSTEM_PROPERTY_PREFIX = "-D";
 
-String version = "2026-11-09.1";
-
-enum Log {
-    ERROR(Color.BRIGHT_RED, System.err),
-    USER(Color.BRIGHT_WHITE, System.out),
-    INFO(Color.BRIGHT_GREEN, System.out);
-
-    enum Color {
-        BRIGHT_RED("\033[38;5;196m"),
-        BRIGHT_WHITE("\033[38;5;255m"),
-        BRIGHT_GREEN("\033[38;5;46m");
-
-        final String code;
-        Color(String code) { this.code = code; }
+    static void createIndex(List<String> arguments) throws IOException {
+        Log.info(NAME + " " + VERSION);
+        applySystemProperties(arguments);
+        var properties = Control.loadProperties(NAME);
+        parseArguments(arguments);
+        var settings = settings(properties);
+        var folder = Path.of(".").toAbsolutePath().normalize();
+        var indexFile = folder.resolve(settings.indexName());
+        var index = Control.findFiles(folder, indexFile, settings);
+        index.unreadable().stream()
+            .map(path -> "Cannot read: " + path)
+            .forEach(Log::error);
+        Control.write(index, indexFile);
+        Log.user("Indexed %d files in %s".formatted(index.files().size(), indexFile));
     }
 
-    static final String RESET = "\u001B[0m";
-    final String value;
-    final PrintStream out;
-
-    Log(Color color, PrintStream out) {
-        this.value = color.code + "%s" + RESET;
-        this.out = out;
+    static boolean isSystemProperty(String argument) {
+        return argument.startsWith(SYSTEM_PROPERTY_PREFIX);
     }
 
-    void out(String message) { this.out.println(this.value.formatted(message)); }
-
-    static void info(String message) { INFO.out(message); }
-    static void user(String message) { USER.out(message); }
-    static void error(String message) { ERROR.out(message); }
-    static void stop(String message) {
-        error(message);
-        System.exit(1);
-    }
-}
-
-enum Arg {
-    HELP("-help", "Show this help"),
-    VERSION("-version", "Show version");
-
-    final String option;
-    final String description;
-
-    Arg(String option, String description) {
-        this.option = option;
-        this.description = description;
+    static String propertyDefinition(String argument) {
+        return argument.substring(SYSTEM_PROPERTY_PREFIX.length());
     }
 
-    static Arg from(String value) {
-        return Stream.of(values())
-            .filter(a -> a.option.equals(value))
-            .findFirst()
-            .orElse(null);
-    }
-
-    static String usage() {
-        return Stream.of(values())
-            .map(a -> "  %-12s %s".formatted(a.option, a.description))
+    static void applySystemProperties(List<String> arguments) throws IOException {
+        var definitions = arguments.stream()
+            .filter(Boundary::isSystemProperty)
+            .map(Boundary::propertyDefinition)
             .collect(Collectors.joining("\n"));
+        var properties = new Properties();
+        properties.load(new StringReader(definitions));
+        System.getProperties().putAll(properties);
     }
-}
 
-void main(String... args) throws Exception {
-    Log.info(APP_NAME + " " + version);
-    applySystemProperties(args);
-    ZCfg.load(APP_NAME);
-    parseArgs(args);
-    var folder = Path.of(".").toAbsolutePath().normalize();
-    var indexName = ZCfg.string(NAME_KEY, NAME_DEFAULT).trim();
-    if (indexName.isEmpty() || indexName.contains("/")) {
-        Log.stop("Index name must be a plain file name, got: " + indexName);
-    }
-    var ignore = ignoredEndings(ZCfg.string(IGNORE_KEY, IGNORE_DEFAULT));
-    var index = folder.resolve(indexName);
-    var files = findFiles(folder, index, ignore);
-    Files.writeString(index, render(folder, files));
-    Log.user("Indexed %d files in %s".formatted(files.size(), index));
-}
-
-boolean isSystemProperty(String arg) {
-    return arg.startsWith(SYSTEM_PROPERTY_PREFIX);
-}
-
-String propertyDefinition(String arg) {
-    return arg.substring(SYSTEM_PROPERTY_PREFIX.length());
-}
-
-void applySystemProperties(String[] args) throws IOException {
-    var definitions = Stream.of(args)
-        .filter(this::isSystemProperty)
-        .map(this::propertyDefinition)
-        .collect(Collectors.joining("\n"));
-    var properties = new Properties();
-    properties.load(new StringReader(definitions));
-    System.getProperties().putAll(properties);
-}
-
-void parseArgs(String[] args) {
-    for (var arg : args) {
-        if (isSystemProperty(arg)) continue;
-        switch (Arg.from(arg)) {
-            case HELP -> printUsage();
-            case VERSION -> System.exit(0);
-            case null -> Log.stop("Unknown argument: " + arg);
-        }
-    }
-}
-
-void printUsage() {
-    Log.user("""
-        Usage: %s [-Dproperty=value...]
-
-        Creates a markdown index in the current directory with links to all files
-        in the current directory and its subfolders. The index file itself is excluded.
-
-        Options:
-        %s
-
-        Config sources (each overwrites previous):
-          $HOME/.%1$s/%s
-          ./%3$s
-          -D flags (e.g., -D%s=README.md or -D%s=.git,.DS_Store,.class,.jar)
-
-        Configurable properties:
-          %4$s=%s          name of the generated index file
-          %5$s=%s  comma-separated endings; matching files and folders are ignored
-        """.formatted(APP_NAME, Arg.usage(), PROPERTIES_FILE, NAME_KEY, IGNORE_KEY, NAME_DEFAULT, IGNORE_DEFAULT));
-    System.exit(0);
-}
-
-List<String> ignoredEndings(String endings) {
-    return Stream.of(endings.split(","))
-        .map(String::trim)
-        .filter(e -> !e.isEmpty())
-        .toList();
-}
-
-boolean ignored(Path path, List<String> ignore) {
-    var name = path.getFileName();
-    if (name == null) return false;
-    var fileName = name.toString();
-    return ignore.stream().anyMatch(fileName::endsWith);
-}
-
-List<Path> findFiles(Path folder, Path index, List<String> ignore) throws IOException {
-    var files = new ArrayList<Path>();
-    Files.walkFileTree(folder, new SimpleFileVisitor<>() {
-        @Override
-        public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-            return !dir.equals(folder) && ignored(dir, ignore)
-                ? FileVisitResult.SKIP_SUBTREE
-                : FileVisitResult.CONTINUE;
-        }
-
-        @Override
-        public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-            if (attrs.isRegularFile() && !file.equals(index) && !ignored(file, ignore)) {
-                files.add(folder.relativize(file));
+    static void parseArguments(List<String> arguments) {
+        for (var argument : arguments) {
+            if (isSystemProperty(argument)) continue;
+            switch (Arg.from(argument)) {
+                case HELP -> printUsage();
+                case VERSION -> System.exit(0);
+                case null -> Log.stop("Unknown argument: " + argument);
             }
-            return FileVisitResult.CONTINUE;
+        }
+    }
+
+    static Entity.Settings settings(Properties properties) {
+        try {
+            return Entity.Settings.from(properties);
+        } catch (IllegalArgumentException invalid) {
+            Log.stop(invalid.getMessage());
+            throw invalid;
+        }
+    }
+
+    static void printUsage() {
+        Log.user("""
+            Usage: %s [-Dproperty=value...]
+
+            Creates a markdown index in the current directory with links to all files
+            in the current directory and its subfolders. The index file itself is excluded.
+
+            Options:
+            %s
+
+            Config sources (each overwrites previous):
+              $HOME/.%1$s/%s
+              ./%3$s
+              -D flags (e.g., -D%s=README.md or -D%s=.git,.DS_Store,.class,.jar)
+
+            Configurable properties:
+              %4$s=%s          name of the generated index file
+              %5$s=%s  comma-separated endings; matching files and folders are ignored
+            """.formatted(NAME, Arg.usage(), Entity.Settings.PROPERTIES_FILE,
+                Entity.Settings.NAME_KEY, Entity.Settings.IGNORE_KEY,
+                Entity.Settings.NAME_DEFAULT, Entity.Settings.IGNORE_DEFAULT));
+        System.exit(0);
+    }
+
+    enum Arg {
+        HELP("-help", "Show this help"),
+        VERSION("-version", "Show version");
+
+        final String option;
+        final String description;
+
+        Arg(String option, String description) {
+            this.option = option;
+            this.description = description;
         }
 
-        @Override
-        public FileVisitResult visitFileFailed(Path file, IOException e) {
-            Log.error("Cannot read: " + file);
-            return FileVisitResult.CONTINUE;
+        static Arg from(String value) {
+            return Stream.of(values())
+                .filter(a -> a.option.equals(value))
+                .findFirst()
+                .orElse(null);
         }
-    });
-    return files.stream()
-        .sorted(Comparator.comparing(Path::toString))
-        .toList();
-}
 
-String render(Path folder, List<Path> files) {
-    var links = files.stream()
-        .map(this::link)
-        .collect(Collectors.joining("\n"));
-    return """
-        # %s
+        static String usage() {
+            return Stream.of(values())
+                .map(a -> "  %-12s %s".formatted(a.option, a.description))
+                .collect(Collectors.joining("\n"));
+        }
+    }
 
-        %s
-        """.formatted(folder.getFileName(), links);
-}
+    enum Log {
+        ERROR(Color.BRIGHT_RED, System.err),
+        USER(Color.BRIGHT_WHITE, System.out),
+        INFO(Color.BRIGHT_GREEN, System.out);
 
-String link(Path file) {
-    var label = file.toString().replace(File.separatorChar, '/');
-    return "- [%s](%s)".formatted(label, href(label));
-}
+        enum Color {
+            BRIGHT_RED("\033[38;5;196m"),
+            BRIGHT_WHITE("\033[38;5;255m"),
+            BRIGHT_GREEN("\033[38;5;46m");
 
-String href(String relativePath) {
-    var encoded = Stream.of(relativePath.split("/"))
-        .map(this::encodeSegment)
-        .collect(Collectors.joining("/"));
-    return encoded.replace("(", "%28").replace(")", "%29");
-}
+            final String code;
+            Color(String code) { this.code = code; }
+        }
 
-String encodeSegment(String segment) {
-    try {
-        return new URI(null, null, segment, null).getRawPath();
-    } catch (Exception e) {
-        return segment;
+        static final String RESET = "\u001B[0m";
+        final String value;
+        final PrintStream out;
+
+        Log(Color color, PrintStream out) {
+            this.value = color.code + "%s" + RESET;
+            this.out = out;
+        }
+
+        void out(String message) { this.out.println(this.value.formatted(message)); }
+
+        static void info(String message) { INFO.out(message); }
+        static void user(String message) { USER.out(message); }
+        static void error(String message) { ERROR.out(message); }
+        static void stop(String message) {
+            error(message);
+            System.exit(1);
+        }
     }
 }
 
-class ZCfg {
+interface Control {
 
-    static Properties CACHE;
+    static Entity.Index findFiles(Path folder, Path indexFile, Entity.Settings settings) throws IOException {
+        var files = new ArrayList<Path>();
+        var unreadable = new ArrayList<Path>();
+        Files.walkFileTree(folder, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                return !dir.equals(folder) && settings.ignored(dir)
+                    ? FileVisitResult.SKIP_SUBTREE
+                    : FileVisitResult.CONTINUE;
+            }
 
-    static void load(String appName) {
-        CACHE = loadProperties(appName);
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (attrs.isRegularFile() && !file.equals(indexFile) && !settings.ignored(file)) {
+                    files.add(folder.relativize(file));
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path file, IOException e) {
+                unreadable.add(file);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        var sorted = files.stream()
+            .sorted(Comparator.comparing(Path::toString))
+            .toList();
+        return new Entity.Index(folder, sorted, List.copyOf(unreadable));
+    }
+
+    static void write(Entity.Index index, Path indexFile) throws IOException {
+        Files.writeString(indexFile, index.markdown());
     }
 
     static Properties loadProperties(String appName) {
         var properties = new Properties();
-        var userHome = System.getProperty("user.home");
-        var globalConfig = Path.of(userHome, "." + appName, PROPERTIES_FILE);
+        var globalConfig = Path.of(System.getProperty("user.home"), "." + appName, Entity.Settings.PROPERTIES_FILE);
         if (Files.exists(globalConfig))
             loadFromFile(globalConfig, properties);
-        var localConfig = Path.of(PROPERTIES_FILE);
+        var localConfig = Path.of(Entity.Settings.PROPERTIES_FILE);
         if (Files.exists(localConfig))
             loadFromFile(localConfig, properties);
         properties.putAll(System.getProperties());
@@ -270,12 +222,80 @@ class ZCfg {
             throw new IllegalStateException("Cannot load properties from: " + file, e);
         }
     }
+}
 
-    static String string(String key) {
-        return CACHE.getProperty(key);
+interface Entity {
+
+    record Settings(String indexName, List<String> ignore) {
+
+        static final String PROPERTIES_FILE = "app.properties";
+        static final String NAME_KEY = "name";
+        static final String NAME_DEFAULT = "index.md";
+        static final String IGNORE_KEY = "ignore";
+        static final String IGNORE_DEFAULT = ".git,.DS_Store,.class";
+
+        static Settings from(Properties properties) {
+            var indexName = properties.getProperty(NAME_KEY, NAME_DEFAULT).trim();
+            if (!isPlainFileName(indexName)) {
+                throw new IllegalArgumentException("Index name must be a plain file name, got: " + indexName);
+            }
+            return new Settings(indexName, endings(properties.getProperty(IGNORE_KEY, IGNORE_DEFAULT)));
+        }
+
+        static boolean isPlainFileName(String name) {
+            return !name.isEmpty() && !name.contains("/");
+        }
+
+        static List<String> endings(String commaSeparated) {
+            return Stream.of(commaSeparated.split(","))
+                .map(String::trim)
+                .filter(e -> !e.isEmpty())
+                .toList();
+        }
+
+        boolean ignored(Path path) {
+            var name = path.getFileName();
+            if (name == null) return false;
+            var fileName = name.toString();
+            return this.ignore.stream().anyMatch(fileName::endsWith);
+        }
     }
 
-    static String string(String key, String defaultValue) {
-        return CACHE.getProperty(key, defaultValue);
+    record Index(Path folder, List<Path> files, List<Path> unreadable) {
+
+        String markdown() {
+            var links = this.files.stream()
+                .map(Index::link)
+                .collect(Collectors.joining("\n"));
+            return """
+                # %s
+
+                %s
+                """.formatted(this.folder.getFileName(), links);
+        }
+
+        static String link(Path file) {
+            var label = file.toString().replace(File.separatorChar, '/');
+            return "- [%s](%s)".formatted(label, href(label));
+        }
+
+        static String href(String relativePath) {
+            var encoded = Stream.of(relativePath.split("/"))
+                .map(Index::encodeSegment)
+                .collect(Collectors.joining("/"));
+            return encoded.replace("(", "%28").replace(")", "%29");
+        }
+
+        static String encodeSegment(String segment) {
+            try {
+                return new URI(null, null, segment, null).getRawPath();
+            } catch (URISyntaxException _) {
+                return segment;
+            }
+        }
     }
+}
+
+void main(String... args) throws Exception {
+    Boundary.createIndex(List.of(args));
 }
