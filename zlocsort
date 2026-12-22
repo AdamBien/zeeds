@@ -1,0 +1,133 @@
+#!/usr/bin/env -S java --source 25
+
+static final String EXTENSION_OPTION = "-ext:";
+static final String DEFAULT_EXTENSION = ".java";
+static final Pattern JAVA_SOURCE_SHEBANG = Pattern.compile("#!.*\\bjava\\b.*--source\\b.*");
+static final int SHEBANG_BYTES = 256;
+
+String name = MethodHandles.lookup().lookupClass().getName();
+String version = "2026-12-22.1";
+
+void sortByLinesOfCode(Path root, String extension) throws IOException {
+    var sources = sourceFiles(root, extension).stream()
+            .map(file -> count(root, file))
+            .flatMap(Optional::stream)
+            .sorted(Comparator.comparingLong(Source::linesOfCode).reversed().thenComparing(Source::file))
+            .toList();
+    var total = sources.stream()
+            .mapToLong(Source::linesOfCode)
+            .sum();
+    var totalRow = "%,8d total in %d files".formatted(total, sources.size());
+    IO.println(Stream.concat(sources.stream().map(Source::row), Stream.of(totalRow))
+            .collect(Collectors.joining("\n")));
+}
+
+List<Path> sourceFiles(Path root, String extension) throws IOException {
+    try (var files = Files.walk(root)) {
+        return files.filter(Files::isRegularFile)
+                .filter(file -> !isHidden(root.relativize(file)))
+                .filter(file -> hasExtension(file, extension) || isJavaSourceScript(file))
+                .toList();
+    }
+}
+
+boolean isHidden(Path relative) {
+    return IntStream.range(0, relative.getNameCount())
+            .mapToObj(relative::getName)
+            .anyMatch(part -> part.toString().startsWith("."));
+}
+
+boolean hasExtension(Path file, String extension) {
+    return file.getFileName().toString().endsWith(extension);
+}
+
+boolean isJavaSourceScript(Path file) {
+    var extensionless = !file.getFileName().toString().contains(".");
+    return extensionless && JAVA_SOURCE_SHEBANG.matcher(firstLine(file)).matches();
+}
+
+/// Only the leading bytes are read: an extensionless file can be a large binary.
+String firstLine(Path file) {
+    try (var content = Files.newInputStream(file)) {
+        return new String(content.readNBytes(SHEBANG_BYTES), StandardCharsets.ISO_8859_1)
+                .lines()
+                .findFirst()
+                .orElse("");
+    } catch (IOException _) {
+        System.err.println("skipping unreadable " + file);
+        return "";
+    }
+}
+
+/// ISO-8859-1 decodes any byte sequence: a source in a legacy encoding is counted instead of failing.
+Optional<Source> count(Path root, Path file) {
+    try (var lines = Files.lines(file, StandardCharsets.ISO_8859_1)) {
+        var linesOfCode = lines.filter(Predicate.not(String::isBlank)).count();
+        return Optional.of(new Source(root.relativize(file), linesOfCode));
+    } catch (IOException | UncheckedIOException _) {
+        System.err.println("skipping unreadable " + file);
+        return Optional.empty();
+    }
+}
+
+String withLeadingDot(String extension) {
+    return extension.startsWith(".") ? extension : "." + extension;
+}
+
+boolean isUnknownOption(String argument) {
+    return argument.startsWith("-") && !argument.startsWith(EXTENSION_OPTION);
+}
+
+void fail(String message) {
+    System.err.println(message + ", see " + name + " -help");
+    System.exit(1);
+}
+
+record Source(Path file, long linesOfCode) {
+
+    String row() {
+        return "%,8d %s".formatted(linesOfCode, file);
+    }
+}
+
+void main(String... args) throws Exception {
+    IO.println(name + " " + version);
+    var arguments = List.of(args);
+    if (arguments.contains("-help")) {
+        IO.println("""
+                Usage: %1$s [directory] [%2$sEXTENSION]
+                  Lists Java source scripts (extensionless files with a "java --source" shebang)
+                  and files with the given extension, sorted by lines of code, largest first.
+                  Lines of code are the non-blank lines. Searches all subfolders,
+                  hidden files and directories are skipped.
+                  directory       defaults to the current directory
+                  %2$sEXTENSION  defaults to %3$s, e.g. %2$s.kt
+                  -help           Show this help
+                  -version        Show version
+                """.formatted(name, EXTENSION_OPTION, DEFAULT_EXTENSION));
+        return;
+    }
+    if (arguments.contains("-version")) {
+        return;
+    }
+    arguments.stream()
+            .filter(this::isUnknownOption)
+            .findFirst()
+            .ifPresent(option -> fail("unknown option: " + option));
+    var extension = arguments.stream()
+            .filter(argument -> argument.startsWith(EXTENSION_OPTION))
+            .findFirst()
+            .map(argument -> argument.substring(EXTENSION_OPTION.length()))
+            .orElse(DEFAULT_EXTENSION);
+    if (extension.isEmpty()) {
+        fail("missing extension after " + EXTENSION_OPTION);
+    }
+    var root = Path.of(arguments.stream()
+            .filter(argument -> !argument.startsWith("-"))
+            .findFirst()
+            .orElse("."));
+    if (!Files.isDirectory(root)) {
+        fail("not a directory: " + root);
+    }
+    sortByLinesOfCode(root, withLeadingDot(extension));
+}
